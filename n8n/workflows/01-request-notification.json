@@ -1,0 +1,250 @@
+{
+  "id": "lendloop-request-notification",
+  "name": "LendLoop - 01 Request Notification (HMAC + Idempotent)",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "errorWorkflow": "lendloop-error-handler"
+  },
+  "nodes": [
+    {
+      "id": "w1-webhook",
+      "name": "Request Event Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        200,
+        300
+      ],
+      "parameters": {
+        "path": "lendloop-request-event",
+        "httpMethod": "POST",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      }
+    },
+    {
+      "id": "w1-verify-hmac",
+      "name": "Verify HMAC & Minimize Payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        460,
+        300
+      ],
+      "parameters": {
+        "jsCode": "const crypto = require(\"crypto\");\nconst item = $input.first();\nconst headers = item.json.headers || {};\nconst secret = $env.LENDLOOP_HMAC_SECRET || \"\";\nconst signature = headers[\"x-lendloop-signature\"] || headers[\"X-LendLoop-Signature\"] || \"\";\nconst timestamp = headers[\"x-lendloop-timestamp\"] || headers[\"X-LendLoop-Timestamp\"] || \"\";\nconst rawBody = typeof item.json.rawBody === \"string\" ? item.json.rawBody : JSON.stringify(item.json.body || {});\n\nconst nowSec = Math.floor(Date.now() / 1000);\nconst parsedTs = Number(timestamp);\nconst withinWindow = Number.isFinite(parsedTs) && Math.abs(nowSec - parsedTs) <= 300;\n\nlet valid = false;\nif (secret && signature && withinWindow) {\n  const expected = \"sha256=\" + crypto.createHmac(\"sha256\", secret).update(`${timestamp}.${rawBody}`).digest(\"hex\");\n  const a = Buffer.from(expected, \"utf8\");\n  const b = Buffer.from(String(signature).trim(), \"utf8\");\n  valid = a.length === b.length && crypto.timingSafeEqual(a, b);\n}\n\nconst body = item.json.body || {};\nconst idempotencyKey = `req:${body.loanId || \"unknown\"}:${body.status || \"updated\"}:${body.eventId || \"evt\"}`;\n\nreturn [{\n  json: {\n    valid,\n    idempotencyKey,\n    minimalNotification: {\n      eventId: body.eventId,\n      loanId: body.loanId,\n      status: body.status,\n      toolName: body.toolName,\n      recipientName: body.recipientName,\n      recipientEmail: body.recipientEmail,\n      counterpartyName: body.counterpartyName,\n      startDate: body.startDate,\n      endDate: body.endDate\n    }\n  }\n}];"
+      }
+    },
+    {
+      "id": "w1-if-valid",
+      "name": "Signature Valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        720,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "boolean": [
+            {
+              "value1": "={{ $json.valid }}",
+              "value2": true
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "w1-respond-401",
+      "name": "Respond 401 Unauthorized",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        980,
+        460
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: false, error: 'Invalid HMAC signature or stale timestamp' }) }}",
+        "options": {
+          "responseCode": 401
+        }
+      }
+    },
+    {
+      "id": "w1-send-notification",
+      "name": "Send Minimal Notification",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        980,
+        200
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.N8N_NOTIFICATION_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ type: 'request_notification', idempotencyKey: $json.idempotencyKey, ...$json.minimalNotification }) }}",
+        "options": {
+          "timeout": 10000
+        }
+      }
+    },
+    {
+      "id": "w1-sign-callback",
+      "name": "Sign Convex Callback",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1240,
+        200
+      ],
+      "parameters": {
+        "jsCode": "const crypto = require(\"crypto\");\nconst prev = $(\"Verify HMAC & Minimize Payload\").first().json;\nconst secret = $env.LENDLOOP_HMAC_SECRET || \"\";\nconst payloadObj = {\n  idempotencyKey: prev.idempotencyKey,\n  eventId: prev.minimalNotification.eventId,\n  loanId: prev.minimalNotification.loanId,\n  loanStatus: prev.minimalNotification.status,\n  deliveryStatus: \"delivered\",\n  workflowName: \"01-request-notification\",\n  executionId: $execution.id,\n  summary: `Notification delivered for ${prev.minimalNotification.status} (${prev.minimalNotification.toolName})`\n};\nconst rawPayload = JSON.stringify(payloadObj);\nconst timestamp = String(Math.floor(Date.now() / 1000));\nconst signature = \"sha256=\" + crypto.createHmac(\"sha256\", secret).update(`${timestamp}.${rawPayload}`).digest(\"hex\");\nreturn [{ json: { rawPayload, timestamp, signature } }];"
+      }
+    },
+    {
+      "id": "w1-writeback-convex",
+      "name": "Write Delivery Status to Convex",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1500,
+        200
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CONVEX_SITE_URL + '/api/n8n/notification-status' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "X-LendLoop-Signature",
+              "value": "={{ $json.signature }}"
+            },
+            {
+              "name": "X-LendLoop-Timestamp",
+              "value": "={{ $json.timestamp }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.rawPayload }}",
+        "options": {
+          "timeout": 10000
+        }
+      }
+    },
+    {
+      "id": "w1-respond-200",
+      "name": "Respond 200 OK",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1760,
+        200
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ ok: true, recorded: true }) }}",
+        "options": {
+          "responseCode": 200
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Request Event Webhook": {
+      "main": [
+        [
+          {
+            "node": "Verify HMAC & Minimize Payload",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify HMAC & Minimize Payload": {
+      "main": [
+        [
+          {
+            "node": "Signature Valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Signature Valid?": {
+      "main": [
+        [
+          {
+            "node": "Send Minimal Notification",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 401 Unauthorized",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Minimal Notification": {
+      "main": [
+        [
+          {
+            "node": "Sign Convex Callback",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sign Convex Callback": {
+      "main": [
+        [
+          {
+            "node": "Write Delivery Status to Convex",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Write Delivery Status to Convex": {
+      "main": [
+        [
+          {
+            "node": "Respond 200 OK",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  }
+}

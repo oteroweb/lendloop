@@ -1,0 +1,129 @@
+{
+  "id": "lendloop-error-handler",
+  "name": "LendLoop - 03 Automation Error Handler",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all"
+  },
+  "nodes": [
+    {
+      "id": "w3-error-trigger",
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        200,
+        300
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "w3-sanitize-and-sign",
+      "name": "Sanitize Failure Metadata & Sign",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        460,
+        300
+      ],
+      "parameters": {
+        "jsCode": "const crypto = require(\"crypto\");\nconst data = $input.first().json || {};\nconst workflowName = data.workflow?.name || \"unknown-workflow\";\nconst executionId = String(data.execution?.id || `exec_${Date.now()}`);\nconst failedNode = data.execution?.lastNodeExecuted || \"unknown-node\";\nconst rawMsg = data.execution?.error?.message || \"Unhandled workflow error\";\nconst errorMessage = String(rawMsg).slice(0, 240);\nconst idempotencyKey = `err:${workflowName}:${executionId}`;\n\nconst alertPayload = {\n  idempotencyKey,\n  workflowName,\n  executionId,\n  failedNode,\n  errorMessage,\n  occurredAt: new Date().toISOString()\n};\n\nconst rawPayload = JSON.stringify(alertPayload);\nconst secret = $env.LENDLOOP_HMAC_SECRET || \"\";\nconst timestamp = String(Math.floor(Date.now() / 1000));\nconst signature = \"sha256=\" + crypto.createHmac(\"sha256\", secret).update(`${timestamp}.${rawPayload}`).digest(\"hex\");\n\nreturn [{ json: { alertPayload, rawPayload, timestamp, signature } }];"
+      }
+    },
+    {
+      "id": "w3-send-alert",
+      "name": "Send Error Alert Webhook",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        740,
+        200
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.N8N_ERROR_ALERT_WEBHOOK_URL }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.alertPayload) }}",
+        "options": {
+          "timeout": 10000
+        }
+      }
+    },
+    {
+      "id": "w3-log-convex",
+      "name": "Log Failure Event in Convex",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        740,
+        400
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.CONVEX_SITE_URL + '/api/n8n/automation-error' }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            },
+            {
+              "name": "X-LendLoop-Signature",
+              "value": "={{ $json.signature }}"
+            },
+            {
+              "name": "X-LendLoop-Timestamp",
+              "value": "={{ $json.timestamp }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "raw",
+        "rawContentType": "application/json",
+        "body": "={{ $json.rawPayload }}",
+        "options": {
+          "timeout": 10000
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Error Trigger": {
+      "main": [
+        [
+          {
+            "node": "Sanitize Failure Metadata & Sign",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sanitize Failure Metadata & Sign": {
+      "main": [
+        [
+          {
+            "node": "Send Error Alert Webhook",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Log Failure Event in Convex",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  }
+}

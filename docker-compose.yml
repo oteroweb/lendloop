@@ -1,0 +1,42 @@
+services:
+  n8n:
+    image: docker.n8n.io/n8nio/n8n:1.78.1
+    container_name: lendloop-n8n
+    restart: unless-stopped
+    ports:
+      - "${N8N_PORT:-5678}:5678"
+    environment:
+      - N8N_HOST=${N8N_HOST:-localhost}
+      - N8N_PORT=5678
+      - N8N_PROTOCOL=${N8N_PROTOCOL:-http}
+      - WEBHOOK_URL=http://${N8N_HOST:-localhost}:${N8N_PORT:-5678}/
+      - GENERIC_TIMEZONE=${GENERIC_TIMEZONE:-UTC}
+      - N8N_ENCRYPTION_KEY=${N8N_ENCRYPTION_KEY:-local_dev_encryption_key_change_me}
+      - N8N_BLOCK_ENV_ACCESS_IN_NODE=false
+      - CONVEX_SITE_URL=${CONVEX_SITE_URL:-http://host.docker.internal:3211}
+      - LENDLOOP_HMAC_SECRET=${LENDLOOP_HMAC_SECRET:-change_me_local_hmac_secret}
+      - N8N_NOTIFICATION_WEBHOOK_URL=${N8N_NOTIFICATION_WEBHOOK_URL:-http://mock-notifier:4010/notify}
+      - N8N_ERROR_ALERT_WEBHOOK_URL=${N8N_ERROR_ALERT_WEBHOOK_URL:-http://mock-notifier:4010/error-alert}
+    volumes:
+      - n8n_data:/home/node/.n8n
+      - ./n8n/workflows:/workflows:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      - mock-notifier
+
+  mock-notifier:
+    image: node:22-alpine
+    container_name: lendloop-mock-notifier
+    restart: unless-stopped
+    working_dir: /app
+    command: ["node", "scripts/mock-notifier.mjs"]
+    ports:
+      - "4010:4010"
+    environment:
+      - MOCK_NOTIFIER_PORT=4010
+    volumes:
+      - ./scripts/mock-notifier.mjs:/app/scripts/mock-notifier.mjs:ro
+
+volumes:
+  n8n_data:
